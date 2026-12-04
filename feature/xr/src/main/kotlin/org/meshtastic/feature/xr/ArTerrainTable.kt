@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -99,6 +100,9 @@ import io.github.sceneview.rememberOnGestureListener
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import org.meshtastic.core.resources.Res
@@ -165,10 +169,17 @@ fun ArTerrainTable(
     val labels = linkPanelText(contourUnits)
     val layer = imagery.firstOrNull()
     val built by rememberTableBuild(nodes, TerrainLayers(layer, buildings, contourUnits, route), buildDispatcher)
-    Box(modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        modifier.fillMaxSize().background(Color.Black).pointerInput(Unit) {
+            // Own the whole overlay, including when there is no AR view to handle the gesture.
+            awaitPointerEventScope {
+                while (true) awaitPointerEvent().changes.forEach { it.consume() }
+            }
+        },
+    ) {
         val parts = (built as? TableBuild.Ready)?.parts
         if (cameraGranted && parts != null && !arFailed) {
-            TableScene(parts, nodes, demo, labels, onSessionFail = { arFailed = true })
+            TableScene(parts, nodes, demo, labels, buildDispatcher, onSessionFail = { arFailed = true })
         }
         val notice =
             if (arFailed) {
@@ -252,6 +263,7 @@ private fun TableScene(
     nodes: List<SpatialNodeSnapshot>,
     demo: Boolean,
     labels: LinkPanelText,
+    buildDispatcher: CoroutineDispatcher,
     onSessionFail: () -> Unit,
 ) {
     val engine = rememberEngine()
@@ -282,7 +294,22 @@ private fun TableScene(
     // A long press on the ground stands a relay there that is only being considered, and checks it against every node.
     var relayAt by remember(parts) { mutableStateOf<LatLon?>(null) }
     var ground by remember { mutableStateOf<Node?>(null) }
-    val relay = remember(parts, relayAt, labels) { relayAt?.let { relayFor(parts, it, labels) } }
+    val relayState = remember(parts, relayAt, labels, buildDispatcher) { mutableStateOf<TableRelay?>(null) }
+    LaunchedEffect(relayState) {
+        val at = relayAt ?: return@LaunchedEffect
+        var builtRelay: TableRelay? = null
+        try {
+            // Assign inside withContext so cancellation on return cannot orphan the bitmap.
+            withContext(buildDispatcher) { builtRelay = relayFor(parts, at, labels) }
+            relayState.value = builtRelay
+            awaitCancellation()
+        } finally {
+            relayState.value = null
+            builtRelay?.panel?.recycle()
+        }
+    }
+    val relay = relayState.value
+    // Filament creation and disposal stay on the main thread, with the scene's other native models.
     val relayInstance =
         remember(modelLoader, relay) { relay?.let { modelLoader.createModelInstance(ByteBuffer.wrap(it.glb)) } }
     DisposableEffect(relayInstance) { onDispose { relayInstance?.let { modelLoader.destroyModel(it.model) } } }
@@ -541,13 +568,10 @@ internal fun tableParts(built: BuiltTerrain, markers: List<NodeMarker>): TablePa
     // Wider than on Android XR, where the table is an arm's length away: a phone looks at it from further off.
     val chipWidth = quad.positions[3] * 2 * PHONE_CHIP_SCALE
     val chips =
-        built.chips.mapNotNull { chip ->
-            // A chip stands straight over its marker's top: that is how it is told which node it names.
-            val marker =
-                markers.firstOrNull { it.top.x == chip.at.x && it.top.z == chip.at.z } ?: return@mapNotNull null
+        built.chips.map { chip ->
             val png = ChipImage.draw(chip.name, chip.color)
             ArChip(
-                marker.node.id,
+                chip.id,
                 BitmapFactory.decodeByteArray(png, 0, png.size),
                 floatArrayOf(chip.at.x, chip.at.y, chip.at.z),
             )
@@ -700,9 +724,16 @@ private fun linkFor(parts: TableParts, picked: List<Long>, labels: LinkPanelText
 /** A relay being considered: its mast and links, and its card above it. */
 private class TableRelay(val glb: ByteArray, val panel: Bitmap, val above: Vec3)
 
-private fun relayFor(parts: TableParts, at: LatLon, labels: LinkPanelText): TableRelay {
-    val plan = relayPlan(parts.geometry, parts.markers.values, at, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ, ::mastOf)
+private suspend fun relayFor(parts: TableParts, at: LatLon, labels: LinkPanelText): TableRelay {
+    val context = currentCoroutineContext()
+    val plan =
+        relayPlan(parts.geometry, parts.markers.values, at, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ) {
+            context.ensureActive()
+            mastOf(it)
+        }
+    context.ensureActive()
     val glb = terrainGlb(relayMeshData(plan), whitePng(), "image/png")
+    context.ensureActive()
     val panel = RelayPanel.draw(plan, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ, labels)
     return TableRelay(glb, panel, Vec3(plan.top.x, plan.top.y + RELAY_PANEL_LIFT, plan.top.z))
 }
