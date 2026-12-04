@@ -12,6 +12,7 @@ a install -t "$(find "$APK_DIR" -name '*.apk' | head -1)" | grep -q Success || {
 a shell pm grant $P android.permission.CAMERA
 a logcat -G 16M
 a logcat -c
+a shell wm size "${DESK_SIZE:-1080x2400}"; a shell wm density "${DESK_DENSITY:-420}"
 a shell am start -n $A
 ( while :; do timeout 20 adb exec-out screencap -p > "$OUT/frames/$(date +%s%3N).png" 2>/dev/null; done ) &
 SHOTS=$!
@@ -20,7 +21,7 @@ wait_log() { # pattern seconds
   for _ in $(seq 1 $(($2 / 3))); do a logcat -d -s DeskTable:V | grep -q -i "$1" && return 0; sleep 3; done; return 1; }
 sleep 60
 say "camera: move to find the plane"
-for i in $(seq 1 12); do
+for i in $(seq 1 8); do
   say "macro $i: $(a emu automation play "$MACROS/Track_horizontal_plane" 2>&1 | tr -d '\r' | tr '\n' ' ')"
   sleep 20
   wait_log "plane" 6 && break

@@ -25,9 +25,17 @@ jobs:
           retention-days: 3
   ar:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: a30-small, api: 30, size: 540x1200, density: 210 }
+          - { name: a30-tiny, api: 30, size: 360x800, density: 140 }
+          - { name: a28-tiny, api: 28, size: 360x800, density: 140 }
     uses: sceneview/sceneview/.github/workflows/ar-emulator-bench.yml@main
     with:
       apk-artifact: desk-apk
-      artifact-name: desk-video
-      command: bash tools/desk-video.sh
-      timeout-minutes: 45
+      artifact-name: desk-${{ matrix.name }}
+      api-level: ${{ matrix.api }}
+      command: DESK_SIZE=${{ matrix.size }} DESK_DENSITY=${{ matrix.density }} bash tools/desk-video.sh
+      timeout-minutes: 40
