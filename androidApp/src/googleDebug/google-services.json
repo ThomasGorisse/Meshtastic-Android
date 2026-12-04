@@ -1,0 +1,24 @@
+{
+  "project_info": {
+    "project_number": "1111",
+    "firebase_url": "https://xxx.firebaseio.com",
+    "project_id": "xxx",
+    "storage_bucket": "xxx.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:xxx:android:1111",
+        "android_client_info": {
+          "package_name": "com.geeksville.mesh.google.debug.deskreplay"
+        }
+      },
+      "api_key": [
+        {
+          "current_key": "APlaceholderAPIKeyWith-ThirtyNineCharsX"
+        }
+      ]
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -41,3 +41,36 @@ Tap two node labels to show a terrain profile, line of sight and first Fresnel z
 `TerrainLineOfSightTest` checks the physical profile, Fresnel radius, Earth curvature, verdict boundaries, ridge obstruction, relay visibility and terrain surface hit testing without Android or AR hardware. Surface tracking, placement, gestures and Filament lifecycle still need device validation.
 
 Modified by Thomas Gorisse, December 4, 2026: phone AR terrain table and link/relay planning prototype.
+
+## Private replay branch (Google debug only)
+
+`codex/desk-table-replay` is a recording harness on top of the PR, not part of it. Its Google debug package is `com.geeksville.mesh.google.debug.deskreplay`, so it installs independently of the ordinary debug app and Play builds. `DeskTableReplayActivity` opens the made-up Rainier/`MeshXrPeaks` scene directly, with no onboarding or radio dependency. The terrain uses elevation colors and metric cards.
+
+The `ar_playback_file` launch extra accepts a readable absolute path inside this package's external files directory. Canonical-path validation rejects traversal and paths outside that directory. The resolved SceneView 4.79.0 AAR supplies `ARReplayProbe` and `LocalARSessionProbe`; the provider selects ARCore playback before the session resumes. Without the extra the harness uses the live camera.
+
+Use a portrait ARCore dataset with a scanned, textured horizontal desk and at least 30 seconds of usable footage. Commands wait up to 30 seconds for a fresh tracking frame, and call the same placement, node-selection and terrain-hit handlers as gestures. No plane or terrain hit is fabricated. `ar_x`/`ar_y` optionally change the placement point as viewport fractions. The relay command projects the table center and invokes the real long-press path there. Release builds have no entry activity, intent parser, replay controller, or `DeskTable` logger.
+
+Run these manually on the bench; they were not executed during implementation:
+
+```sh
+SERIAL=09291JEC223501
+PKG=com.geeksville.mesh.google.debug.deskreplay
+COMPONENT=$PKG/org.meshtastic.app.xr.DeskTableReplayActivity
+DATASET=/sdcard/Android/data/$PKG/files/desk-session.mp4
+APK=/private/tmp/mesh-desk-build/desk-table-replay-arm64.apk
+
+adb -s "$SERIAL" install -r "$APK"
+adb -s "$SERIAL" shell mkdir -p "/sdcard/Android/data/$PKG/files"
+adb -s "$SERIAL" push desk-session.mp4 "$DATASET"
+adb -s "$SERIAL" shell pm grant "$PKG" android.permission.CAMERA
+adb -s "$SERIAL" shell am start -W -n "$COMPONENT" --es ar_playback_file "$DATASET" --es ar_action place
+# Wait for DeskTable: "ARCore plane found" and "table placed".
+adb -s "$SERIAL" shell am start -W --activity-single-top -n "$COMPONENT" --es ar_action link --el ar_from 1 --el ar_to 3
+# Wait for "link shown verdict=...", then:
+adb -s "$SERIAL" shell am start -W --activity-single-top -n "$COMPONENT" --es ar_action relay
+# Expect "relay placed sees N of M".
+```
+
+In another terminal, inspect `adb -s "$SERIAL" logcat -s DeskTable:I '*:S'`. To film a take, run `adb -s "$SERIAL" shell screenrecord --time-limit 30 /sdcard/desk-table.mp4` before driving the actions in the first terminal, then `adb -s "$SERIAL" pull /sdcard/desk-table.mp4`. Restart the activity with `am start -S` and the playback-file extra for another take; the three action intents alone keep the current session. Remove only this harness when done: `adb -s "$SERIAL" uninstall "$PKG"`.
+
+Actual dataset playback, visual placement, gesture interactions, permission denial, unavailable ARCore and native resource behavior still require device verification. Local compilation/tests are not evidence that a recorded session plays successfully on the bench.

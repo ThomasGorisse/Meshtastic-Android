@@ -193,7 +193,7 @@ private fun city(id: Long, latitude: Double, longitude: Double, name: String, co
 internal val CITY_ROUTE = TerrainRoute(forward = listOf(1, 2, 4), back = listOf(4, 1))
 
 /** `log.tag.MeshXrPeaks DEBUG`: around Mount Rainier, to check relief, towers and links on ground that has some. */
-private val PEAKS =
+internal val PEAKS =
     listOf(
         SpatialNodeSnapshot(1, LatLon(46.786, -121.735), isConnectedRadio = true, shortName = "PARA"),
         SpatialNodeSnapshot(2, LatLon(46.835, -121.731), shortName = "MUIR", hopsAway = 0, signal = SpatialSignal.GOOD),

@@ -16,7 +16,9 @@
 /app/release
 **/debug/**
 !/androidApp/src/debug/**
+!feature/xr/src/debug/**
 **/release/**
+!feature/xr/src/release/**
 
 # Java KeyStore certificates
 *.jks
@@ -111,3 +113,6 @@ build-scan-*.scan
 # Python bytecode from scripts/
 __pycache__/
 *.pyc
+
+# This variant file contains only the same public placeholders as androidApp/google-services.json.
+!androidApp/src/googleDebug/google-services.json

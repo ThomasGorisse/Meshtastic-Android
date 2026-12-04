@@ -46,6 +46,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -275,6 +276,7 @@ private fun TableScene(
     var yawDegrees by rememberSaveable { mutableFloatStateOf(0f) }
     var tableMeters by rememberSaveable { mutableFloatStateOf(DEFAULT_TABLE_METERS) }
     var latestFrame by remember { mutableStateOf<Frame?>(null) }
+    var frameSerial by remember { mutableLongStateOf(0L) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     var reticlePhase by remember { mutableStateOf(ReticlePhase.SEARCHING) }
     var cameraReady by remember { mutableStateOf(false) }
@@ -314,6 +316,15 @@ private fun TableScene(
         remember(modelLoader, relay) { relay?.let { modelLoader.createModelInstance(ByteBuffer.wrap(it.glb)) } }
     DisposableEffect(relayInstance) { onDispose { relayInstance?.let { modelLoader.destroyModel(it.model) } } }
 
+    DisposableEffect(link, placed) {
+        if (placed && link != null) deskTableLog("link shown verdict=${link.verdict}")
+        onDispose {}
+    }
+    DisposableEffect(relay, placed) {
+        if (placed && relay != null) deskTableLog("relay placed sees ${relay.seen} of ${relay.total}")
+        onDispose {}
+    }
+
     // Made once per build and destroyed with it: Filament owns these, not the garbage collector.
     val instances =
         remember(modelLoader, parts) { parts.models.map { modelLoader.createModelInstance(ByteBuffer.wrap(it)) } }
@@ -339,6 +350,59 @@ private fun TableScene(
         }
     }
 
+    fun placeTable(x: Float, y: Float): Boolean {
+        val hit = latestFrame?.takeIf { isTracking }?.let { deskPlacementHit(it, x, y) } ?: return false
+        anchor = hit.createAnchor()
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        deskTableLog("table placed")
+        return true
+    }
+    fun selectNode(id: Long) {
+        picked = if (picked.size == 1 && picked[0] != id) picked + id else listOf(id)
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+    fun dropRelay(x: Float, y: Float): Boolean {
+        val frame = latestFrame
+        val table = ground
+        val coordinate =
+            if (isTracking && placed && frame != null && table != null) {
+                groundAt(frame, table, parts.geometry, x, y, viewport)
+            } else {
+                null
+            }
+        if (coordinate == null) return false
+        relayAt = coordinate
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        return true
+    }
+    DeskTableAutomation(
+        DeskTableCallbacks(
+            frame = { frameSerial },
+            place = { x, y -> placeTable(viewport.width * x, viewport.height * y) },
+            link = { from, to ->
+                if (placed && isTracking && from != to && parts.markers.keys.containsAll(listOf(from, to))) {
+                    picked = emptyList()
+                    selectNode(from)
+                    selectNode(to)
+                    true
+                } else {
+                    false
+                }
+            },
+            relay = {
+                val frame = latestFrame
+                val table = ground
+                val screen =
+                    if (frame != null && table != null) {
+                        terrainCenterOnScreen(frame, table, parts.geometry, viewport)
+                    } else {
+                        null
+                    }
+                screen?.let { dropRelay(it.first, it.second) } ?: false
+            },
+        ),
+    )
+
     Box(Modifier.fillMaxSize()) {
         ARSceneView(
             modifier = Modifier.fillMaxSize().onSizeChanged { viewport = it },
@@ -349,6 +413,10 @@ private fun TableScene(
             // The table must sit on a measured horizontal surface, including when moved.
             instantPlacementMode = Config.InstantPlacementMode.DISABLED,
             sessionConfiguration = { _, config -> config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL },
+            onSessionPaused = {
+                latestFrame = null
+                isTracking = false
+            },
             onSessionFailed = {
                 Logger.w { "AR terrain table session unavailable: ${it::class.simpleName}" }
                 onSessionFail()
@@ -356,6 +424,7 @@ private fun TableScene(
             sceneUnderstanding = SceneUnderstanding(occlusion = false, planeVisualization = !placed),
             onSessionUpdated = { session, frame ->
                 latestFrame = frame
+                frameSerial++
                 cameraReady = true
                 isTracking = frame.camera.trackingState == TrackingState.TRACKING
                 if (!surfaceFound) {
@@ -365,14 +434,13 @@ private fun TableScene(
                                 it.type == Plane.Type.HORIZONTAL_UPWARD_FACING &&
                                 it.subsumedBy == null
                         }
+                    if (surfaceFound) deskTableLog("ARCore plane found")
                 }
                 if (placed) flight.step(frame.timestamp)
                 // `log.tag.MeshArPlace DEBUG`: put the table down mid-screen as soon as the camera tracks, for
                 // captures.
                 if (!placed && isTracking && autoPlace && viewport != IntSize.Zero) {
-                    deskPlacementHit(frame, viewport.width / 2f, viewport.height * 0.6f)?.let {
-                        anchor = it.createAnchor()
-                    }
+                    placeTable(viewport.width / 2f, viewport.height * 0.6f)
                 }
             },
             onGestureListener =
@@ -381,25 +449,12 @@ private fun TableScene(
                     val frame = latestFrame?.takeIf { isTracking } ?: return@rememberOnGestureListener
                     val chip = if (placed) chipAt(frame, chipNodes, event.x, event.y, viewport) else null
                     if (chip != null) {
-                        picked = if (picked.size == 1 && picked[0] != chip) picked + chip else listOf(chip)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        selectNode(chip)
                         return@rememberOnGestureListener
                     }
-                    deskPlacementHit(frame, event.x, event.y)?.let { hit ->
-                        anchor = hit.createAnchor()
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    }
+                    placeTable(event.x, event.y)
                 },
-                onLongPress = { event, _ ->
-                    val frame = latestFrame
-                    val table = ground
-                    if (isTracking && placed && frame != null && table != null) {
-                        groundAt(frame, table, parts.geometry, event.x, event.y, viewport)?.let {
-                            relayAt = it
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        }
-                    }
-                },
+                onLongPress = { event, _ -> dropRelay(event.x, event.y) },
                 onScroll = { _, event, _, distance ->
                     if (placed && isTracking && event.pointerCount == 1) {
                         yawDegrees -= distance.x * YAW_DEGREES_PER_PX
@@ -707,7 +762,7 @@ fun opensArTableAtLaunch(context: Context): Boolean =
     context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 && Log.isLoggable("MeshArTable", Log.DEBUG)
 
 /** A link being checked: its rod on the ground, its side view over the middle. */
-private class TableLink(val glb: ByteArray, val panel: Bitmap, val above: Vec3)
+private class TableLink(val glb: ByteArray, val panel: Bitmap, val above: Vec3, val verdict: LinkVerdict)
 
 private fun linkFor(parts: TableParts, picked: List<Long>, labels: LinkPanelText): TableLink? {
     val markers = picked.mapNotNull(parts.markers::get)
@@ -718,11 +773,11 @@ private fun linkFor(parts: TableParts, picked: List<Long>, labels: LinkPanelText
     val glb = terrainGlb(linkMeshData(a.top, b.top, profile), whitePng(), "image/png")
     val panel = LinkPanel.draw(a.node.shortName, b.node.shortName, profile, labels)
     val above = Vec3((a.top.x + b.top.x) / 2, max(a.top.y, b.top.y) + PANEL_LIFT, (a.top.z + b.top.z) / 2)
-    return TableLink(glb, panel, above)
+    return TableLink(glb, panel, above, profile.verdict)
 }
 
 /** A relay being considered: its mast and links, and its card above it. */
-private class TableRelay(val glb: ByteArray, val panel: Bitmap, val above: Vec3)
+private class TableRelay(val glb: ByteArray, val panel: Bitmap, val above: Vec3, val seen: Int, val total: Int)
 
 private suspend fun relayFor(parts: TableParts, at: LatLon, labels: LinkPanelText): TableRelay {
     val context = currentCoroutineContext()
@@ -735,7 +790,13 @@ private suspend fun relayFor(parts: TableParts, at: LatLon, labels: LinkPanelTex
     val glb = terrainGlb(relayMeshData(plan), whitePng(), "image/png")
     context.ensureActive()
     val panel = RelayPanel.draw(plan, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ, labels)
-    return TableRelay(glb, panel, Vec3(plan.top.x, plan.top.y + RELAY_PANEL_LIFT, plan.top.z))
+    return TableRelay(
+        glb,
+        panel,
+        Vec3(plan.top.x, plan.top.y + RELAY_PANEL_LIFT, plan.top.z),
+        plan.seen,
+        plan.links.size,
+    )
 }
 
 /**
@@ -844,3 +905,32 @@ private const val NANOS_PER_SECOND = 1_000_000_000.0
 private const val MAX_STEP = 0.1
 private const val ROUTE_REST = 1.5
 private const val DEMO_GAP = 1.2
+
+/**
+ * The debug relay command projects the table center and then performs the exact same terrain hit-test as a long press.
+ */
+private fun terrainCenterOnScreen(
+    frame: Frame,
+    table: Node,
+    geometry: SpatialTerrainGeometry,
+    viewport: IntSize,
+): Pair<Float, Float>? {
+    if (viewport == IntSize.Zero) return null
+    val center = geometry.surfacePosition(geometry.transform.coordinate(0f, 0f))
+    val world = table.worldTransform * Float4(center.x, center.y, center.z, 1f)
+    val view = FloatArray(16)
+    val projection = FloatArray(16)
+    val viewProjection = FloatArray(16)
+    frame.camera.getViewMatrix(view, 0)
+    frame.camera.getProjectionMatrix(projection, 0, 0.05f, 100f)
+    android.opengl.Matrix.multiplyMM(viewProjection, 0, projection, 0, view, 0)
+    val clip = FloatArray(4)
+    android.opengl.Matrix.multiplyMV(clip, 0, viewProjection, 0, floatArrayOf(world.x, world.y, world.z, 1f), 0)
+    return if (clip[3] > 0f && clip[2] in -clip[3]..clip[3]) {
+        val x = (clip[0] / clip[3] + 1f) / 2f * viewport.width
+        val y = (1f - clip[1] / clip[3]) / 2f * viewport.height
+        (x to y).takeIf { x in 0f..viewport.width.toFloat() && y in 0f..viewport.height.toFloat() }
+    } else {
+        null
+    }
+}

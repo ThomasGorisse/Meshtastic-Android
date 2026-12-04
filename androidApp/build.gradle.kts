@@ -178,7 +178,11 @@ configurations
 
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
-        variant.flavorName?.let { flavor -> variant.applicationId.set("com.geeksville.mesh.$flavor.debug") }
+        variant.flavorName?.let { flavor ->
+            // The recording harness installs independently of the ordinary debug app and Play builds.
+            val replaySuffix = if (flavor == "google") ".deskreplay" else ""
+            variant.applicationId.set("com.geeksville.mesh.$flavor.debug$replaySuffix")
+        }
     }
     // Native libs are over half of the fdroid APK and deflate to under half their size. F-Droid and IzzyOnDroid ship
     // the APK itself, so compress them there; google ships an AAB and keeps them stored for mmap loading.
