@@ -7,35 +7,39 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 60
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@v5
         with:
-          name: desk-apk
-          run-id: 47401392373
-          github-token: ${{ github.token }}
-          path: out
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
+      - name: Build the x86_64 demo APK
+        run: |
+          mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+          ./gradlew :androidApp:assembleGoogleDebug
+          mkdir -p out && find androidApp/build/outputs/apk -name '*.apk' | grep x86_64 | head -1 | xargs -I{} cp {} out/desk.apk
+          ls -la out
       - uses: actions/upload-artifact@v5
         with:
           name: desk-apk
           path: out/desk.apk
           retention-days: 3
-  ar:
+  replay-check:
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: a30-small, api: 30, size: 540x1200, density: 210 }
-          - { name: a30-tiny, api: 30, size: 360x800, density: 140 }
-          - { name: a28-tiny, api: 28, size: 360x800, density: 140 }
+        api: [29, 28]
     uses: sceneview/sceneview/.github/workflows/ar-emulator-bench.yml@main
     with:
       apk-artifact: desk-apk
-      artifact-name: desk-${{ matrix.name }}
+      artifact-name: desk-check-${{ matrix.api }}
       api-level: ${{ matrix.api }}
-      command: DESK_SIZE=${{ matrix.size }} DESK_DENSITY=${{ matrix.density }} bash tools/desk-video.sh
-      timeout-minutes: 40
+      command: bash tools/desk-check.sh
