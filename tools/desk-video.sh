@@ -10,19 +10,23 @@ say() { echo "[desk $(date +%s)] $*" | tee -a "$OUT/timeline.txt"; }
 a uninstall $P >/dev/null 2>&1
 a install -t "$(find "$APK_DIR" -name '*.apk' | head -1)" | grep -q Success || { echo infra > "$OUT/verdict.txt"; exit 1; }
 a shell pm grant $P android.permission.CAMERA
+a logcat -G 16M
 a logcat -c
 a shell am start -n $A
 ( while :; do timeout 20 adb exec-out screencap -p > "$OUT/frames/$(date +%s%3N).png" 2>/dev/null; done ) &
 SHOTS=$!
-trap 'kill $SHOTS 2>/dev/null; a logcat -d -s DeskTable:V ARCore:W AndroidRuntime:E > "$OUT/logcat.txt"; a logcat -d -b crash > "$OUT/crash.txt"' EXIT
+trap 'kill $SHOTS 2>/dev/null; a logcat -d > "$OUT/logcat-full.txt"; a logcat -d -s DeskTable:V ARCore:W AndroidRuntime:E > "$OUT/logcat.txt"; a logcat -d -b crash > "$OUT/crash.txt"' EXIT
 wait_log() { # pattern seconds
   for _ in $(seq 1 $(($2 / 3))); do a logcat -d -s DeskTable:V | grep -q -i "$1" && return 0; sleep 3; done; return 1; }
 sleep 60
 say "camera: move to find the plane"
-for i in 1 2 3 4; do
-  a emu automation play "$MACROS/Track_horizontal_plane"; sleep 40
-  wait_log "plane" 15 && break
+for i in $(seq 1 12); do
+  say "macro $i: $(a emu automation play "$MACROS/Track_horizontal_plane" 2>&1 | tr -d '\r' | tr '\n' ' ')"
+  sleep 20
+  wait_log "plane" 6 && break
 done
+a logcat -d > "$OUT/logcat-tracking.txt"
+if ! wait_log "plane" 3; then say "NO PLANE"; exit 1; fi
 say "place"
 a shell am start --activity-single-top -n $A --es ar_action place
 wait_log "table placed" 90 || say "NOT PLACED"
