@@ -20,6 +20,11 @@ rc=0
 wait_log "table placed" 200 && say "PLACED" || { say "NOT PLACED"; rc=1; }
 a shell am start --activity-single-top -n $A --es ar_action link --el ar_from 1 --el ar_to 3
 wait_log "link shown" 60 && say "LINK" || { say "NO LINK"; rc=1; }
+a logcat -d -s DeskTable:V > "$AR_OUT/logcat-pass1.txt"
+# Second pass over the same clip: relay right after placement, while the table is still in view.
+a logcat -c
+a shell am start -S -n $A --es ar_playback_file $D/desk.mp4 --es ar_action place
+wait_log "table placed" 200 && say "PLACED (pass 2)" || { say "NOT PLACED (pass 2)"; rc=1; }
 a shell am start --activity-single-top -n $A --es ar_action relay
 wait_log "relay placed" 90 && say "RELAY" || { say "NO RELAY"; rc=1; }
 exit $rc
