@@ -26,7 +26,6 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -41,7 +40,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,10 +63,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import co.touchlab.kermit.Logger
 import com.google.ar.core.Anchor
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
+import com.google.ar.core.HitResult
 import com.google.ar.core.Plane
 import com.google.ar.core.TrackingState
 import dev.romainguy.kotlin.math.Float3
@@ -98,6 +103,8 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import org.meshtastic.core.resources.Res
 import org.meshtastic.core.resources.close
+import org.meshtastic.core.resources.xr_ar_unavailable
+import org.meshtastic.core.resources.xr_table_gestures
 import org.meshtastic.core.resources.xr_terrain_empty
 import org.meshtastic.core.resources.xr_terrain_flat
 import org.meshtastic.core.resources.xr_terrain_loading
@@ -135,7 +142,11 @@ fun ArTerrainTable(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onDismiss)
+    NavigationBackHandler(
+        state = rememberNavigationEventState(NavigationEventInfo.None),
+        isBackEnabled = true,
+        onBackCompleted = onDismiss,
+    )
     val context = LocalContext.current
     var cameraGranted by remember {
         mutableStateOf(
@@ -146,52 +157,29 @@ fun ArTerrainTable(
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) cameraGranted = true else onDismiss()
         }
-    var asked by rememberSaveable { mutableStateOf(false) }
-    SideEffect {
-        if (!cameraGranted && !asked) {
-            asked = true
-            requestCamera.launch(Manifest.permission.CAMERA)
-        }
+    @Suppress("UnnecessaryLaunchedEffect") // Permission requests run once per screen entry, never per recomposition.
+    LaunchedEffect(Unit) {
+        if (!cameraGranted) requestCamera.launch(Manifest.permission.CAMERA)
     }
-    // Taken once the first position arrives, as on Android XR: a node update must not restart the build.
-    val full = remember(nodes.isNotEmpty()) { meshCircleOrNull(nodes) }
+    var arFailed by remember { mutableStateOf(false) }
+    val labels = linkPanelText(contourUnits)
     val layer = imagery.firstOrNull()
-    val built by
-        produceState<TableBuild>(TableBuild.Loading, full) {
-            val circle = full
-            if (circle == null) {
-                value = TableBuild.Empty
-                return@produceState
-            }
-            val http = HttpClient()
-            value =
-                try {
-                    withContext(buildDispatcher) {
-                        val raised = buildings?.takeIf { hasBuildings(it) }
-                        val shown = SpatialZoom.circle(circle, 1.0, null)
-                        val terrain =
-                            buildTerrain(shown, nodes, TerrainLayers(layer, raised, contourUnits, route), http, TerrainCache())
-                        TableBuild.Ready(tableParts(terrain, nodeMarkers(terrain.geometry, nodes, shown)))
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-                    // The message names tile coordinates, which place the mesh to a few kilometers.
-                    Logger.w { "AR terrain table failed to build: ${e::class.simpleName}" }
-                    TableBuild.Failed
-                } finally {
-                    http.close()
-                }
-        }
+    val built by rememberTableBuild(nodes, TerrainLayers(layer, buildings, contourUnits, route), buildDispatcher)
     Box(modifier.fillMaxSize().background(Color.Black)) {
         val parts = (built as? TableBuild.Ready)?.parts
-        if (cameraGranted && parts != null) TableScene(parts, nodes, demo)
+        if (cameraGranted && parts != null && !arFailed) {
+            TableScene(parts, nodes, demo, labels, onSessionFail = { arFailed = true })
+        }
         val notice =
-            when (val b = built) {
-                TableBuild.Loading -> Res.string.xr_terrain_loading
-                TableBuild.Empty -> Res.string.xr_terrain_empty
-                TableBuild.Failed -> Res.string.xr_terrain_unavailable
-                is TableBuild.Ready -> if (b.parts.flat) Res.string.xr_terrain_flat else null
+            if (arFailed) {
+                Res.string.xr_ar_unavailable
+            } else {
+                when (val b = built) {
+                    TableBuild.Loading -> Res.string.xr_terrain_loading
+                    TableBuild.Empty -> Res.string.xr_terrain_empty
+                    TableBuild.Failed -> Res.string.xr_terrain_unavailable
+                    is TableBuild.Ready -> if (b.parts.flat) Res.string.xr_terrain_flat else null
+                }
             }
         notice?.let { Notice(stringResource(it), Modifier.align(Alignment.Center)) }
         FilledTonalIconButton(
@@ -200,21 +188,72 @@ fun ArTerrainTable(
         ) {
             Icon(MeshtasticIcons.Close, contentDescription = stringResource(Res.string.close))
         }
-        layer?.attribution?.takeIf { it.isNotBlank() }?.let { credit ->
-            Text(
-                credit,
-                color = Color.White.copy(alpha = 0.8f),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.align(Alignment.BottomEnd).safeDrawingPadding().padding(8.dp),
-            )
+        layer
+            ?.attribution
+            ?.takeIf { it.isNotBlank() }
+            ?.let { credit ->
+                Text(
+                    credit,
+                    color = Color.White.copy(alpha = 0.8f),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.align(Alignment.BottomEnd).safeDrawingPadding().padding(8.dp),
+                )
+            }
+    }
+}
+
+@Composable
+private fun rememberTableBuild(
+    nodes: List<SpatialNodeSnapshot>,
+    layers: TerrainLayers,
+    buildDispatcher: CoroutineDispatcher,
+): State<TableBuild> {
+    // Taken once the first position arrives, as on Android XR: a node update must not restart the build.
+    val full = remember(nodes.isNotEmpty()) { meshCircleOrNull(nodes) }
+    return produceState<TableBuild>(TableBuild.Loading, full) {
+        val circle = full
+        if (circle == null) {
+            value = TableBuild.Empty
+            return@produceState
         }
+        val http = HttpClient()
+        value =
+            try {
+                withContext(buildDispatcher) {
+                    val raised = layers.buildings?.takeIf { hasBuildings(it) }
+                    val shown = SpatialZoom.circle(circle, 1.0, null)
+                    val terrain =
+                        buildTerrain(
+                            shown,
+                            nodes,
+                            TerrainLayers(layers.imagery, raised, layers.contours, layers.route),
+                            http,
+                            TerrainCache(),
+                        )
+                    TableBuild.Ready(tableParts(terrain, nodeMarkers(terrain.geometry, nodes, shown)))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                // The message names tile coordinates, which place the mesh to a few kilometers.
+                Logger.w { "AR terrain table failed to build: ${e::class.simpleName}" }
+                TableBuild.Failed
+            } finally {
+                http.close()
+            }
     }
 }
 
 /** The camera, the reticle until the table is down, then the table on its anchor. */
 @Composable
 @Suppress("LongMethod", "CyclomaticComplexMethod")
-private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo: Boolean) {
+private fun TableScene(
+    parts: TableParts,
+    nodes: List<SpatialNodeSnapshot>,
+    demo: Boolean,
+    labels: LinkPanelText,
+    onSessionFail: () -> Unit,
+) {
     val engine = rememberEngine()
     val modelLoader = rememberModelLoader(engine)
     val materialLoader = rememberMaterialLoader(engine)
@@ -232,17 +271,18 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
     val placed = anchor != null
     val context = LocalContext.current
     // Two chips tapped in turn make a link to check; a third starts a new one.
-    var picked by remember(parts) { mutableStateOf(if (picksLinkAtLaunch(context)) defaultLink(parts) else emptyList()) }
+    var picked by
+        remember(parts) { mutableStateOf(if (picksLinkAtLaunch(context)) defaultLink(parts) else emptyList()) }
     val chipNodes = remember(parts) { HashMap<Long, Node>() }
     val autoPlace = remember(context) { opensArTableAtLaunch(context) && Log.isLoggable("MeshArPlace", Log.DEBUG) }
-    val link = remember(parts, picked) { linkFor(parts, picked) }
+    val link = remember(parts, picked, labels) { linkFor(parts, picked, labels) }
     val linkInstance =
         remember(modelLoader, link) { link?.let { modelLoader.createModelInstance(ByteBuffer.wrap(it.glb)) } }
     DisposableEffect(linkInstance) { onDispose { linkInstance?.let { modelLoader.destroyModel(it.model) } } }
     // A long press on the ground stands a relay there that is only being considered, and checks it against every node.
     var relayAt by remember(parts) { mutableStateOf<LatLon?>(null) }
     var ground by remember { mutableStateOf<Node?>(null) }
-    val relay = remember(parts, relayAt) { relayAt?.let { relayFor(parts, it) } }
+    val relay = remember(parts, relayAt, labels) { relayAt?.let { relayFor(parts, it, labels) } }
     val relayInstance =
         remember(modelLoader, relay) { relay?.let { modelLoader.createModelInstance(ByteBuffer.wrap(it.glb)) } }
     DisposableEffect(relayInstance) { onDispose { relayInstance?.let { modelLoader.destroyModel(it.model) } } }
@@ -254,7 +294,9 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
     // One instance per comet: an instance is one set of entities, so two comets cannot share it.
     val cometInstances =
         remember(modelLoader, flight) {
-            flight.comets.map { modelLoader.createModelInstance(ByteBuffer.wrap(parts.cometModels.getValue(it.colorKey))) }
+            flight.comets.map {
+                modelLoader.createModelInstance(ByteBuffer.wrap(parts.cometModels.getValue(it.colorKey)))
+            }
         }
     DisposableEffect(instances, cometInstances) {
         onDispose {
@@ -277,8 +319,13 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
             modelLoader = modelLoader,
             materialLoader = materialLoader,
             cameraNode = cameraNode,
-            // A rough depth until a plane is found, so the table goes down on the first tap even on a plain desk.
-            instantPlacementMode = Config.InstantPlacementMode.LOCAL_Y_UP,
+            // The table must sit on a measured horizontal surface, including when moved.
+            instantPlacementMode = Config.InstantPlacementMode.DISABLED,
+            sessionConfiguration = { _, config -> config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL },
+            onSessionFailed = {
+                Logger.w { "AR terrain table session unavailable: ${it::class.simpleName}" }
+                onSessionFail()
+            },
             sceneUnderstanding = SceneUnderstanding(occlusion = false, planeVisualization = !placed),
             onSessionUpdated = { session, frame ->
                 latestFrame = frame
@@ -286,12 +333,17 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
                 isTracking = frame.camera.trackingState == TrackingState.TRACKING
                 if (!surfaceFound) {
                     surfaceFound =
-                        session.getAllTrackables(Plane::class.java).any { it.trackingState == TrackingState.TRACKING }
+                        session.getAllTrackables(Plane::class.java).any {
+                            it.trackingState == TrackingState.TRACKING &&
+                                it.type == Plane.Type.HORIZONTAL_UPWARD_FACING &&
+                                it.subsumedBy == null
+                        }
                 }
                 if (placed) flight.step(frame.timestamp)
-                // `log.tag.MeshArPlace DEBUG`: put the table down mid-screen as soon as the camera tracks, for captures.
+                // `log.tag.MeshArPlace DEBUG`: put the table down mid-screen as soon as the camera tracks, for
+                // captures.
                 if (!placed && isTracking && autoPlace && viewport != IntSize.Zero) {
-                    placementHit(frame, viewport.width / 2f, viewport.height * 0.6f, instantPlacement = true)?.let {
+                    deskPlacementHit(frame, viewport.width / 2f, viewport.height * 0.6f)?.let {
                         anchor = it.createAnchor()
                     }
                 }
@@ -299,15 +351,14 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
             onGestureListener =
             rememberOnGestureListener(
                 onSingleTapConfirmed = { event, _ ->
-                    val frame = latestFrame ?: return@rememberOnGestureListener
+                    val frame = latestFrame?.takeIf { isTracking } ?: return@rememberOnGestureListener
                     val chip = if (placed) chipAt(frame, chipNodes, event.x, event.y, viewport) else null
                     if (chip != null) {
                         picked = if (picked.size == 1 && picked[0] != chip) picked + chip else listOf(chip)
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         return@rememberOnGestureListener
                     }
-                    placementHit(frame, event.x, event.y, instantPlacement = true)?.let { hit ->
-                        anchor?.detach()
+                    deskPlacementHit(frame, event.x, event.y)?.let { hit ->
                         anchor = hit.createAnchor()
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
@@ -315,16 +366,23 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
                 onLongPress = { event, _ ->
                     val frame = latestFrame
                     val table = ground
-                    if (frame != null && table != null) {
+                    if (isTracking && placed && frame != null && table != null) {
                         groundAt(frame, table, parts.geometry, event.x, event.y, viewport)?.let {
                             relayAt = it
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         }
                     }
                 },
-                onScroll = { _, _, _, distance -> yawDegrees -= distance.x * YAW_DEGREES_PER_PX },
+                onScroll = { _, event, _, distance ->
+                    if (placed && isTracking && event.pointerCount == 1) {
+                        yawDegrees -= distance.x * YAW_DEGREES_PER_PX
+                    }
+                },
                 onScale = { detector, _, _ ->
-                    tableMeters = (tableMeters * detector.scaleFactor).coerceIn(MIN_TABLE_METERS, MAX_TABLE_METERS)
+                    if (placed && isTracking) {
+                        tableMeters =
+                            (tableMeters * detector.scaleFactor).coerceIn(MIN_TABLE_METERS, MAX_TABLE_METERS)
+                    }
                 },
             ),
         ) {
@@ -332,6 +390,7 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
                 PlacementReticle(
                     xPx = viewport.width / 2f,
                     yPx = viewport.height / 2f,
+                    predicate = { (it.trackable as? Plane)?.type == Plane.Type.HORIZONTAL_UPWARD_FACING },
                     onHitResultChanged = { hit -> reticlePhase = reticlePhaseFor(hasHit = hit != null) },
                 ) {
                     PlacementReticleVisual(materialLoader = materialLoader, phase = reticlePhase)
@@ -339,7 +398,7 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
             }
             anchor?.let { placedAnchor ->
                 key(placedAnchor) {
-                    AnchorNode(anchor = placedAnchor) {
+                    AnchorNode(anchor = placedAnchor, apply = { isEditable = false }) {
                         // The model is a unit square, so its scale is the table's width in meters. It is lifted by
                         // the depth of its skirt, so the plate stands on the surface rather than in it.
                         Node(rotation = Rotation(y = yawDegrees), scale = Scale(tableMeters)) {
@@ -348,7 +407,8 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
                                 parts.chips.forEach { chip ->
                                     BillboardNode(
                                         bitmap = chip.bitmap,
-                                        widthMeters = parts.chipWidth * if (chip.id in picked) PICKED_SCALE else 1f,
+                                        widthMeters = parts.chipWidth,
+                                        scale = Scale(if (chip.id in picked) PICKED_SCALE else 1f),
                                         position = Position(chip.at[0], chip.at[1] + parts.chipLift, chip.at[2]),
                                         cameraPositionProvider = { cameraNode.worldPosition },
                                         apply = { chipNodes[chip.id] = this },
@@ -389,7 +449,26 @@ private fun TableScene(parts: TableParts, nodes: List<SpatialNodeSnapshot>, demo
                 trackingFailureReason = null,
             )
         if (!placed) ARCoachingOverlay(guidance)
+        Text(
+            stringResource(Res.string.xr_table_gestures),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier =
+            Modifier.align(Alignment.TopCenter)
+                .safeDrawingPadding()
+                .padding(start = 76.dp, end = 16.dp, top = 16.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.9f))
+                .padding(8.dp),
+        )
     }
+}
+
+/** Ceilings and walls cannot support the desk table. Use the same filter for initial placement and moves. */
+private fun deskPlacementHit(frame: Frame, x: Float, y: Float): HitResult? {
+    if (frame.camera.trackingState != TrackingState.TRACKING) return null
+    val hits = frame.hitTest(x, y).filter { (it.trackable as? Plane)?.type == Plane.Type.HORIZONTAL_UPWARD_FACING }
+    return placementHit(frame, hits, instantPlacement = false)
 }
 
 /** A comet's model, hidden until it is sent; [onNode] hands over the node the frame loop moves. */
@@ -435,6 +514,7 @@ internal class ArChip(val id: Long, val bitmap: Bitmap, val at: FloatArray)
  * Everything on the table as glTF, so any renderer that reads it can draw it: the ground with its image, and each
  * vertex-colored layer with a white one, which glTF multiplies away.
  */
+@Suppress("LongParameterList") // Immutable transfer of the terrain build to the renderer.
 internal class TableParts(
     val models: List<ByteArray>,
     val chips: List<ArChip>,
@@ -451,22 +531,30 @@ internal class TableParts(
 internal fun tableParts(built: BuiltTerrain, markers: List<NodeMarker>): TableParts {
     val white = whitePng()
     val ground =
-        built.image?.let { terrainGlb(built.terrain, it, "image/jpeg") } ?: terrainGlb(built.terrain, white, "image/png")
+        built.image?.let { terrainGlb(built.terrain, it, "image/jpeg") }
+            ?: terrainGlb(built.terrain, white, "image/png")
     val layers =
-        listOfNotNull(built.skirt, built.bezel, built.markers, built.buildings, built.contours)
-            .map { terrainGlb(it, white, "image/png") }
+        listOfNotNull(built.skirt, built.bezel, built.markers, built.buildings, built.contours).map {
+            terrainGlb(it, white, "image/png")
+        }
     val quad = chipMeshData()
     // Wider than on Android XR, where the table is an arm's length away: a phone looks at it from further off.
     val chipWidth = quad.positions[3] * 2 * PHONE_CHIP_SCALE
     val chips =
         built.chips.mapNotNull { chip ->
             // A chip stands straight over its marker's top: that is how it is told which node it names.
-            val marker = markers.firstOrNull { it.top.x == chip.at.x && it.top.z == chip.at.z } ?: return@mapNotNull null
+            val marker =
+                markers.firstOrNull { it.top.x == chip.at.x && it.top.z == chip.at.z } ?: return@mapNotNull null
             val png = ChipImage.draw(chip.name, chip.color)
-            ArChip(marker.node.id, BitmapFactory.decodeByteArray(png, 0, png.size), floatArrayOf(chip.at.x, chip.at.y, chip.at.z))
+            ArChip(
+                marker.node.id,
+                BitmapFactory.decodeByteArray(png, 0, png.size),
+                floatArrayOf(chip.at.x, chip.at.y, chip.at.z),
+            )
         }
     val paths = built.links.values.take(MAX_LINK_COMETS) + built.routes
-    val cometModels = paths.map { it.color }.distinct().associateWith { terrainGlb(cometMeshData(it), white, "image/png") }
+    val cometModels =
+        paths.map { it.color }.distinct().associateWith { terrainGlb(cometMeshData(it), white, "image/png") }
     return TableParts(
         models = listOf(ground) + layers,
         chips = chips,
@@ -505,8 +593,7 @@ private class ArComet(val path: CometPath) {
     }
 
     fun step(dt: Double) {
-        val n = node ?: return
-        if (!isFlying) return
+        val n = node?.takeIf { isFlying } ?: return
         val pose = path.at(elapsed)
         elapsed += dt
         if (pose == null) {
@@ -575,10 +662,13 @@ private fun towards(x: Float, y: Float, z: Float): Quaternion {
     val bz = z / length
     // Half-way between +z and b: axis +z × b, angle from their dot product.
     val w = 1f + bz
-    if (w < 1e-6f) return Quaternion(0f, 1f, 0f, 0f)
-    val q = Quaternion(-by, bx, 0f, w)
-    val n = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
-    return Quaternion(q.x / n, q.y / n, q.z / n, q.w / n)
+    return if (w < 1e-6f) {
+        Quaternion(0f, 1f, 0f, 0f)
+    } else {
+        val q = Quaternion(-by, bx, 0f, w)
+        val n = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        Quaternion(q.x / n, q.y / n, q.z / n, q.w / n)
+    }
 }
 
 /** The mesh's circle, as Android XR takes it, or null with no node placed. */
@@ -595,14 +685,14 @@ fun opensArTableAtLaunch(context: Context): Boolean =
 /** A link being checked: its rod on the ground, its side view over the middle. */
 private class TableLink(val glb: ByteArray, val panel: Bitmap, val above: Vec3)
 
-private fun linkFor(parts: TableParts, picked: List<Long>): TableLink? {
-    if (picked.size != 2) return null
-    val a = parts.markers[picked[0]] ?: return null
-    val b = parts.markers[picked[1]] ?: return null
+private fun linkFor(parts: TableParts, picked: List<Long>, labels: LinkPanelText): TableLink? {
+    val markers = picked.mapNotNull(parts.markers::get)
+    if (picked.size != 2 || markers.size != 2) return null
+    val (a, b) = markers
     val profile =
         linkProfile(parts.geometry, a.node.coordinate, b.node.coordinate, mastOf(a), mastOf(b), DEFAULT_FREQUENCY_MHZ)
     val glb = terrainGlb(linkMeshData(a.top, b.top, profile), whitePng(), "image/png")
-    val panel = LinkPanel.draw(a.node.shortName, b.node.shortName, profile)
+    val panel = LinkPanel.draw(a.node.shortName, b.node.shortName, profile, labels)
     val above = Vec3((a.top.x + b.top.x) / 2, max(a.top.y, b.top.y) + PANEL_LIFT, (a.top.z + b.top.z) / 2)
     return TableLink(glb, panel, above)
 }
@@ -610,20 +700,27 @@ private fun linkFor(parts: TableParts, picked: List<Long>): TableLink? {
 /** A relay being considered: its mast and links, and its card above it. */
 private class TableRelay(val glb: ByteArray, val panel: Bitmap, val above: Vec3)
 
-private fun relayFor(parts: TableParts, at: LatLon): TableRelay {
+private fun relayFor(parts: TableParts, at: LatLon, labels: LinkPanelText): TableRelay {
     val plan = relayPlan(parts.geometry, parts.markers.values, at, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ, ::mastOf)
     val glb = terrainGlb(relayMeshData(plan), whitePng(), "image/png")
-    val panel = RelayPanel.draw(plan, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ)
+    val panel = RelayPanel.draw(plan, RELAY_MAST_METERS, DEFAULT_FREQUENCY_MHZ, labels)
     return TableRelay(glb, panel, Vec3(plan.top.x, plan.top.y + RELAY_PANEL_LIFT, plan.top.z))
 }
 
 /**
  * Where a tap's ray meets the ground on the table, as a coordinate: the ray is brought into the table's own frame and
- * walked until it goes under the relief, inside the disk.
+ * intersected with the rendered surface triangles, excluding the skirt and bezel.
  */
 @Suppress("ReturnCount")
-private fun groundAt(frame: Frame, table: Node, geometry: SpatialTerrainGeometry, x: Float, y: Float, viewport: IntSize): LatLon? {
-    if (viewport == IntSize.Zero) return null
+private fun groundAt(
+    frame: Frame,
+    table: Node,
+    geometry: SpatialTerrainGeometry,
+    x: Float,
+    y: Float,
+    viewport: IntSize,
+): LatLon? {
+    if (viewport == IntSize.Zero || table.isDestroyed || !table.isVisible) return null
     val view = FloatArray(16)
     val projection = FloatArray(16)
     val viewProjection = FloatArray(16)
@@ -644,23 +741,7 @@ private fun groundAt(frame: Frame, table: Node, geometry: SpatialTerrainGeometry
     }
     val near = unproject(-1f) ?: return null
     val far = unproject(1f) ?: return null
-    val radius = geometry.transform.diskRadius
-    var before = near
-    for (i in 1..RAY_STEPS) {
-        val t = i.toFloat() / RAY_STEPS
-        // The far plane is 100 m off; a table is within a couple of meters, so the walk covers the first few.
-        val k = t * t * RAY_REACH
-        val p = Float3(near.x + (far.x - near.x) * k, near.y + (far.y - near.y) * k, near.z + (far.z - near.z) * k)
-        if (p.x * p.x + p.z * p.z <= radius * radius) {
-            val coordinate = geometry.transform.coordinate(p.x, p.z)
-            if (p.y <= geometry.groundHeight(coordinate)) {
-                val mid = Float3((p.x + before.x) / 2, 0f, (p.z + before.z) / 2)
-                return geometry.transform.coordinate(mid.x, mid.z)
-            }
-        }
-        before = p
-    }
-    return null
+    return terrainHit(geometry, Vec3(near.x, near.y, near.z), Vec3(far.x, far.y, far.z))
 }
 
 /** Towers and routers stand higher than a radio in a pocket; the snapshot carries no antenna height of its own. */
@@ -673,8 +754,7 @@ private fun defaultLink(parts: TableParts): List<Long> {
         parts.markers.values
             .filter { it !== own }
             .maxByOrNull { (it.foot.x - own.foot.x).let { d -> d * d } + (it.foot.z - own.foot.z).let { d -> d * d } }
-            ?: return emptyList()
-    return listOf(own.node.id, far.node.id)
+    return far?.let { listOf(own.node.id, it.node.id) }.orEmpty()
 }
 
 /**
@@ -692,10 +772,10 @@ private fun chipAt(frame: Frame, chips: Map<Long, Node>, x: Float, y: Float, vie
     val clip = FloatArray(4)
     var best: Long? = null
     var bestDistance = TAP_REACH_PX * TAP_REACH_PX
-    for ((id, node) in chips) {
+    for ((id, node) in chips.filterValues { !it.isDestroyed && it.isVisible }) {
         val p = node.worldPosition
         android.opengl.Matrix.multiplyMV(clip, 0, viewProjection, 0, floatArrayOf(p.x, p.y, p.z, 1f), 0)
-        if (clip[3] <= 0f) continue
+        if (clip[3] <= 0f || clip[2] !in -clip[3]..clip[3]) continue
         val sx = (clip[0] / clip[3] + 1f) / 2f * viewport.width
         val sy = (1f - clip[1] / clip[3]) / 2f * viewport.height
         val d = (sx - x) * (sx - x) + (sy - y) * (sy - y)
@@ -720,8 +800,6 @@ private const val PANEL_LIFT = 0.16f
 private const val RELAY_MAST_METERS = 10.0
 private const val RELAY_PANEL_WIDTH = 0.34f
 private const val RELAY_PANEL_LIFT = 0.14f
-private const val RAY_STEPS = 600
-private const val RAY_REACH = 0.05f
 private const val PICKED_SCALE = 1.35f
 private const val TAP_REACH_PX = 120f
 private const val DEFAULT_TABLE_METERS = 0.5f

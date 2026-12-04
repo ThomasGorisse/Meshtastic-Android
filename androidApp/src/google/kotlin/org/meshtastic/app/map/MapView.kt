@@ -188,7 +188,6 @@ import org.meshtastic.core.resources.heading
 import org.meshtastic.core.resources.latitude
 import org.meshtastic.core.resources.longitude
 import org.meshtastic.core.resources.manage_map_layers
-import org.meshtastic.core.resources.xr_terrain_on_desk
 import org.meshtastic.core.resources.map_tile_source
 import org.meshtastic.core.resources.now
 import org.meshtastic.core.resources.position
@@ -199,6 +198,7 @@ import org.meshtastic.core.resources.speed_mph
 import org.meshtastic.core.resources.timestamp
 import org.meshtastic.core.resources.track_point
 import org.meshtastic.core.resources.unknown
+import org.meshtastic.core.resources.xr_terrain_on_desk
 import org.meshtastic.core.ui.component.NodeChip
 import org.meshtastic.core.ui.component.Quality
 import org.meshtastic.core.ui.icon.Layers
@@ -227,7 +227,6 @@ import org.meshtastic.feature.map.component.CustomMapLayersSheet
 import org.meshtastic.feature.map.component.DeleteWaypointDialog
 import org.meshtastic.feature.map.component.EditWaypointDialog
 import org.meshtastic.feature.map.component.MapButton
-import org.meshtastic.feature.xr.LocalOpenDeskTable
 import org.meshtastic.feature.map.component.MapControlsOverlay
 import org.meshtastic.feature.map.component.MapFilterSheet
 import org.meshtastic.feature.map.component.MeshMapFitPadding
@@ -263,6 +262,7 @@ import org.meshtastic.feature.map.trackFadeAlpha
 import org.meshtastic.feature.map.trackFadeLevel
 import org.meshtastic.feature.map.trackFadeLevelAlpha
 import org.meshtastic.feature.map.trackRecency
+import org.meshtastic.feature.xr.LocalOpenDeskTable
 import org.meshtastic.proto.BoundingBox
 import org.meshtastic.proto.Position
 import org.meshtastic.proto.Waypoint

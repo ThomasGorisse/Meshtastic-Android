@@ -30,12 +30,12 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -119,7 +119,8 @@ fun SpatialShell(
             )
             // On a phone the same table stands on a real surface, through the camera.
             if (tableShown) {
-                val made = debugNodes()
+                val made =
+                    if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) debugNodes() else null
                 ArTerrainTable(
                     made ?: nodes,
                     imagery,
@@ -139,6 +140,7 @@ fun SpatialShell(
  * Opens the terrain table on the camera, for a phone's map toolbar: null on Android XR, where the orbiter's map button
  * opens it beside the panel, and outside [SpatialShell].
  */
+@Suppress("CompositionLocalAllowlist") // Platform capability, matching core:ui map providers.
 val LocalOpenDeskTable = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 /** Draws nothing without an XR session, so phones and tablets never see it. */

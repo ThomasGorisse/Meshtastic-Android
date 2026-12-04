@@ -18,18 +18,11 @@
 
 package org.meshtastic.feature.xr
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Typeface
 import org.meshtastic.feature.map.terrain.spatial.LatLon
 import org.meshtastic.feature.map.terrain.spatial.SpatialTerrainGeometry
 import org.meshtastic.feature.map.terrain.spatial.Vec3
-import java.util.Locale
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.sqrt
 
 /** How much of the first Fresnel zone a link keeps free: the 60% rule of thumb, then any at all. */
@@ -49,7 +42,14 @@ internal class ProfileSample(val t: Double, val ground: Double, val line: Double
 
     /** The clearance in zone radii: 1 is the whole zone free, 0 the line grazing the ground, below 0 the line in it. */
     val fraction: Double
-        get() = if (radius <= 0) 1.0 else clearance / radius
+        get() =
+            if (radius > 0) {
+                clearance / radius
+            } else if (clearance < 0) {
+                Double.NEGATIVE_INFINITY
+            } else {
+                1.0
+            }
 
     val verdict: LinkVerdict
         get() =
@@ -84,6 +84,9 @@ internal fun linkProfile(
     frequencyMHz: Double,
     count: Int = PROFILE_SAMPLES,
 ): LinkProfile {
+    require(frequencyMHz.isFinite() && frequencyMHz > 0)
+    require(count >= 2)
+    require(mastA.isFinite() && mastA >= 0 && mastB.isFinite() && mastB >= 0)
     val transform = geometry.transform
     val frame = transform.frame
     val pa = frame.localPosition(a, 0.0)
@@ -91,16 +94,23 @@ internal fun linkProfile(
     val dx = (pb.x - pa.x).toDouble()
     val dz = (pb.z - pa.z).toDouble()
     val distance = sqrt(dx * dx + dz * dz)
+    // At least two samples per crossed height-field cell: a fixed count can skip a narrow ridge entirely.
+    val crossedCells =
+        maxOf(
+            abs(dx) / frame.widthMeters.coerceAtLeast(1.0) * (geometry.columns - 1),
+            abs(dz) / frame.depthMeters.coerceAtLeast(1.0) * (geometry.rows - 1),
+        )
+    val steps = maxOf(count, 2 * ceil(crossedCells).toInt())
     fun groundAt(t: Double): Double {
-        val here = LatLon(a.latitude + (b.latitude - a.latitude) * t, a.longitude + (b.longitude - a.longitude) * t)
+        val here = frame.coordinate((pa.x + dx * t).toFloat(), (pa.z + dz * t).toFloat())
         return transform.altitude(geometry.groundHeight(here))
     }
     val start = groundAt(0.0) + mastA
     val end = groundAt(1.0) + mastB
     val wavelength = SPEED_OF_LIGHT / (frequencyMHz * 1e6)
     val samples =
-        (0..count).map { i ->
-            val t = i.toDouble() / count
+        (0..steps).map { i ->
+            val t = i.toDouble() / steps
             val d1 = distance * t
             val d2 = distance - d1
             val bulge = d1 * d2 / (2 * EFFECTIVE_EARTH_RADIUS)
@@ -153,7 +163,9 @@ internal fun relayPlan(
 ): RelayPlan {
     val foot = geometry.surfacePosition(at)
     val top = Vec3(foot.x, foot.y + RELAY_HEIGHT, foot.z)
-    val links = markers.map { it to linkProfile(geometry, at, it.node.coordinate, mastMeters, mastOf(it), frequencyMHz) }
+    val links = markers.map {
+        it to linkProfile(geometry, at, it.node.coordinate, mastMeters, mastOf(it), frequencyMHz)
+    }
     return RelayPlan(foot, top, links)
 }
 
@@ -167,149 +179,11 @@ internal fun relayMeshData(plan: RelayPlan): TerrainMeshData {
     return acc.build()
 }
 
-/** The relay's card: how many nodes it would reach, then each node with its verdict's dot. */
-internal object RelayPanel {
-    fun draw(plan: RelayPlan, mastMeters: Double, frequencyMHz: Double): Bitmap {
-        val rows = plan.links.sortedBy { it.second.verdict.ordinal }.take(MAX_ROWS)
-        val width = 760
-        val height = 150 + rows.size * 52 + 24
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE6141821.toInt() }
-        canvas.drawRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), 36f, 36f, paint)
-        val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            typeface = Typeface.DEFAULT_BOLD
-            textSize = 44f
-        }
-        canvas.drawText("Relay here sees ${plan.seen} of ${plan.links.size}", 36f, 70f, title)
-        val sub = Paint(title).apply {
-            typeface = Typeface.DEFAULT
-            textSize = 30f
-            color = 0xFFC9D1DC.toInt()
-        }
-        canvas.drawText(String.format(Locale.US, "%.0f m mast · %.0f MHz · long-press to move", mastMeters, frequencyMHz), 36f, 114f, sub)
-        val name = Paint(sub).apply {
-            textSize = 34f
-            color = 0xFFFFFFFF.toInt()
-        }
-        rows.forEachIndexed { i, (marker, profile) ->
-            val y = 150f + i * 52f + 34f
-            paint.color = verdictColor(profile.verdict).toArgb()
-            canvas.drawCircle(56f, y - 11f, 13f, paint)
-            canvas.drawText(marker.node.shortName.ifBlank { "!" + marker.node.id.toString(16) }, 88f, y, name)
-            canvas.drawText(String.format(Locale.US, "%.1f km", profile.distanceMeters / 1000), width - 200f, y, sub)
-        }
-        return bitmap
-    }
-
-    private const val MAX_ROWS = 8
-}
-
 internal fun verdictColor(verdict: LinkVerdict): Rgb = when (verdict) {
     LinkVerdict.Clear -> Rgb(0.30f, 0.85f, 0.45f)
     LinkVerdict.Marginal -> Rgb(0.98f, 0.75f, 0.20f)
     LinkVerdict.Blocked -> Rgb(0.95f, 0.30f, 0.28f)
 }
-
-/**
- * The link's side view, as a planner draws it: the ground, the line, the first Fresnel zone around it and where the
- * ground breaks into it, under the two names, the distance and the verdict. Height is stretched to fit, as such
- * profiles always are.
- */
-internal object LinkPanel {
-    const val WIDTH = 960
-    const val HEIGHT = 480
-
-    @Suppress("LongMethod")
-    fun draw(fromName: String, toName: String, profile: LinkProfile): Bitmap {
-        val bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        paint.color = 0xE6141821.toInt()
-        canvas.drawRoundRect(RectF(0f, 0f, WIDTH.toFloat(), HEIGHT.toFloat()), 36f, 36f, paint)
-
-        val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            typeface = Typeface.DEFAULT_BOLD
-            textSize = 44f
-        }
-        canvas.drawText("$fromName  →  $toName", 36f, 70f, text)
-        val sub = Paint(text).apply {
-            typeface = Typeface.DEFAULT
-            textSize = 30f
-            color = 0xFFC9D1DC.toInt()
-        }
-        val km = profile.distanceMeters / 1000
-        canvas.drawText(
-            String.format(Locale.US, "%.1f km · %.0f MHz · antennas 2 m up", km, profile.frequencyMHz),
-            36f,
-            112f,
-            sub,
-        )
-        val verdict = profile.verdict
-        val badge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = verdictColor(verdict).toArgb() }
-        val label =
-            when (verdict) {
-                LinkVerdict.Clear -> "Clear"
-                LinkVerdict.Marginal -> "Fresnel zone partly blocked"
-                LinkVerdict.Blocked -> "No line of sight"
-            }
-        val badgeText = Paint(text).apply {
-            textSize = 30f
-            color = 0xFF111111.toInt()
-        }
-        val badgeWidth = badgeText.measureText(label) + 40f
-        canvas.drawRoundRect(RectF(WIDTH - 36f - badgeWidth, 40f, WIDTH - 36f, 88f), 24f, 24f, badge)
-        canvas.drawText(label, WIDTH - 16f - badgeWidth, 75f, badgeText)
-
-        // The chart: meters up the side, the link along the bottom.
-        val left = 36f
-        val right = WIDTH - 36f
-        val top = 140f
-        val bottom = HEIGHT - 36f
-        val samples = profile.samples
-        val low = samples.minOf { min(it.ground, it.line - it.radius) }
-        val high = samples.maxOf { max(it.ground, it.line + it.radius) }
-        val span = (high - low).coerceAtLeast(1.0)
-        fun x(t: Double) = (left + (right - left) * t).toFloat()
-        fun y(meters: Double) = (bottom - (bottom - top) * (meters - low) / span).toFloat()
-
-        val zone = Path()
-        samples.forEachIndexed { i, s -> if (i == 0) zone.moveTo(x(s.t), y(s.line + s.radius)) else zone.lineTo(x(s.t), y(s.line + s.radius)) }
-        samples.asReversed().forEach { s -> zone.lineTo(x(s.t), y(s.line - s.radius)) }
-        zone.close()
-        paint.color = 0x553FA9F5
-        canvas.drawPath(zone, paint)
-
-        val ground = Path()
-        ground.moveTo(x(0.0), bottom)
-        samples.forEach { ground.lineTo(x(it.t), y(it.ground)) }
-        ground.lineTo(x(1.0), bottom)
-        ground.close()
-        paint.color = 0xFF6B5A43.toInt()
-        canvas.drawPath(ground, paint)
-
-        // Where the ground reaches into the zone, in the verdict's color, so the culprit stands out.
-        val hit = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 8f }
-        for (i in 0 until samples.size - 1) {
-            val s = samples[i]
-            if (s.verdict == LinkVerdict.Clear) continue
-            hit.color = verdictColor(s.verdict).toArgb()
-            canvas.drawLine(x(s.t), y(s.ground), x(samples[i + 1].t), y(samples[i + 1].ground), hit)
-        }
-
-        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            strokeWidth = 5f
-        }
-        canvas.drawLine(x(0.0), y(samples.first().line), x(1.0), y(samples.last().line), line)
-        return bitmap
-    }
-}
-
-private fun Rgb.toArgb(): Int =
-    (0xFF shl 24) or ((r * 255).toInt() shl 16) or ((g * 255).toInt() shl 8) or (b * 255).toInt()
 
 /** The share of the first zone a link should keep free. */
 private const val CLEAR_FRACTION = 0.6
