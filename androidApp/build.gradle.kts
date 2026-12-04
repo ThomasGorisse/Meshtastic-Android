@@ -89,7 +89,7 @@ configure<ApplicationExtension> {
                 providers.of(LocaleQualifiersValueSource::class) { parameters.resourcesDir.set(appResourcesDir) }.get()
             androidResources.localeFilters.addAll(resourceLocaleFilters(qualifiers))
         }
-        ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
+        ndk { abiFilters += listOf("x86_64") }
     }
 
     // Disable ABI splits for bundle builds or when explicitly requested via Gradle property.
@@ -101,7 +101,7 @@ configure<ApplicationExtension> {
         abi {
             isEnable = !disableSplits
             reset()
-            include("armeabi-v7a", "arm64-v8a")
+            include("x86_64")
             isUniversalApk = true
         }
     }

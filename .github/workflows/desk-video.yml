@@ -1,0 +1,41 @@
+name: Desk table video (fork only, throwaway)
+on:
+  push:
+    branches: [ci/desk-table-video]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
+      - name: Build the x86_64 demo APK
+        run: |
+          mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+          ./gradlew :androidApp:assembleGoogleDebug
+          mkdir -p out && find androidApp/build/outputs/apk -name '*.apk' | grep x86_64 | head -1 | xargs -I{} cp {} out/desk.apk
+          ls -la out
+      - uses: actions/upload-artifact@v5
+        with:
+          name: desk-apk
+          path: out/desk.apk
+          retention-days: 3
+  ar:
+    needs: build
+    uses: sceneview/sceneview/.github/workflows/ar-emulator-bench.yml@main
+    with:
+      apk-artifact: desk-apk
+      artifact-name: desk-video
+      command: bash tools/desk-video.sh
+      timeout-minutes: 45
